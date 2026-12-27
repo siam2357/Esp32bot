@@ -1,0 +1,92 @@
+import os, io, wave, uuid, json
+import requests
+from flask import Flask, request, jsonify, send_file
+import anthropic
+
+app = Flask(__name__)
+
+# এনভায়রনমেন্ট ভ্যারিয়েবল (Render-এ সেট করবে)
+SECRET = os.environ["BOT_SECRET"]            # ESP32-এর API_KEY-এর সাথে মিলবে
+CLAUDE_KEY = os.environ["ANTHROPIC_API_KEY"]
+STT_KEY = os.environ["STT_API_KEY"]          # স্পিচ-টু-টেক্সট সার্ভিসের কী
+TTS_KEY = os.environ["TTS_API_KEY"]          # টেক্সট-টু-স্পিচ সার্ভিসের কী
+
+client = anthropic.Anthropic(api_key=CLAUDE_KEY)
+AUDIO_STORE = {}  # অস্থায়ী অডিও
+
+SYSTEM = (
+    "তুমি একটা ছোট ডেস্ক রোবট। উত্তর ছোট রাখো, এক-দুই বাক্যে। "
+    "সবসময় শুধু JSON দাও: {\"mood\": \"happy|sad|surprised|sleepy|thinking|neutral\", \"text\": \"...\"}"
+)
+
+def pcm_to_wav(pcm: bytes, rate=16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+def speech_to_text(wav: bytes) -> str:
+    # উদাহরণ: OpenAI Whisper এপিআই। অন্য সার্ভিস চাইলে এখানে বদলাও।
+    r = requests.post(
+        "https://api.openai.com/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {STT_KEY}"},
+        files={"file": ("a.wav", wav, "audio/wav")},
+        data={"model": "whisper-1", "language": "bn"},
+        timeout=30,
+    )
+    return r.json().get("text", "")
+
+def text_to_speech(text: str) -> bytes:
+    # উদাহরণ: OpenAI TTS, raw PCM আউটপুট (24kHz), নিচে 16kHz-এ নামানো হয়েছে
+    r = requests.post(
+        "https://api.openai.com/v1/audio/speech",
+        headers={"Authorization": f"Bearer {TTS_KEY}"},
+        json={"model": "tts-1", "voice": "alloy", "input": text, "response_format": "pcm"},
+        timeout=60,
+    )
+    pcm24 = r.content
+    # ২৪ কিলোহার্টজ থেকে ১৬ কিলোহার্টজ: প্রতি ৩টা স্যাম্পলের ২টা রাখো
+    import array
+    a = array.array("h"); a.frombytes(pcm24)
+    out = array.array("h", [a[i] for i in range(len(a)) if i % 3 != 2])
+    return out.tobytes()
+
+@app.route("/voice", methods=["POST"])
+def voice():
+    if request.headers.get("Authorization") != f"Bearer {SECRET}":
+        return jsonify(error="unauthorized"), 401
+
+    wav = pcm_to_wav(request.data)
+    user_text = speech_to_text(wav)
+    if not user_text.strip():
+        return jsonify(mood="sad", audio_url="")
+
+    msg = client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=200,
+        system=SYSTEM,
+        messages=[{"role": "user", "content": user_text}],
+    )
+    raw = msg.content[0].text
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = {"mood": "neutral", "text": raw}
+
+    pcm = text_to_speech(data["text"])
+    key = uuid.uuid4().hex
+    AUDIO_STORE[key] = pcm
+    base = request.host_url.rstrip("/")
+    return jsonify(mood=data.get("mood", "neutral"), audio_url=f"{base}/audio/{key}")
+
+@app.route("/audio/<key>")
+def audio(key):
+    pcm = AUDIO_STORE.pop(key, None)
+    if pcm is None:
+        return "gone", 404
+    return send_file(io.BytesIO(pcm), mimetype="application/octet-stream")
+
+@app.route("/")
+def health():
+    return "ok"
